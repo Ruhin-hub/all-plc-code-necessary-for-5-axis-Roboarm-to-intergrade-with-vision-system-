@@ -1,0 +1,1200 @@
+initRobot. Main.st
+
+
+
+
+(*********************************************************************************
+ * Copyright: B&R Industrial Automation GmbH 
+ * Author:    huebnern 
+ * Created:   January 23, 2020/8:20 AM  
+ * Edited: May 18, 2020 
+ * Editor: strasserm
+ *********************************************************************************)
+//Motion task for the robot
+PROGRAM _INIT
+	
+	//Init for MpRoboticsFlex
+	fbMpRobotic5Arm.Enable 				:= TRUE;
+	fbMpRobotic5Arm.MpLink 				:= ADR(g5AxRobA);
+	fbMpRobotic5Arm.Parameters 			:= ADR(ParRobot); 
+	
+	//Init robot parameters
+	ParRobot.Jog.PathLimits.Acceleration 	:= INIT_PATH_ACCELERATION;
+	ParRobot.Jog.PathLimits.Deceleration 	:= INIT_PATH_DECELERATION;
+	ParRobot.Jog.PathLimits.Velocity 		:= INIT_PATH_VELOCITY;
+	Par.Velocity							:= INIT_VELOCITY;
+	Par.Acceleration						:= INIT_ACCELERATION;
+	Par.Deceleration						:= INIT_DECELERATION;
+	Par.Override							:= INIT_OVERRIDE;
+	
+	//Set initial positions
+	Par.PosMCS[0] 							:= INIT_HOMING_POS_X;
+	Par.PosMCS[1]							:= INIT_HOMING_POS_Y_B_C;
+	Par.PosMCS[2]							:= INIT_HOMING_POS_Z;
+	Par.PosMCS[3]							:= INIT_HOMING_POS_Y_B_C;
+	Par.PosMCS[4]							:= INIT_HOMING_POS_Y_B_C;
+	
+	(*Change directory for robot programs if simulated*)
+	IF DiagCpuIsSimulated() THEN 
+		//fb_FileDevice.pParam := ADR('/DEVICE=C:\projects\IgusRobot\Logical\HD\CNC_PrgDir\');
+		fb_FileDevice.pParam := ADR('/DEVICE=..\..\..\..\Logical\HD\CNC_PrgDir\');
+	ELSE
+		fb_FileDevice.pParam := ADR('/DEVICE=F:\');
+	END_IF
+	
+	(*Create FileDevice depending for robotic programs*)
+	fb_FileDevice.pDevice := ADR('CNC_PrgDir');
+	fb_FileDevice.enable := TRUE;
+	
+END_PROGRAM
+
+PROGRAM _CYCLIC
+	
+	//**********************T M Ashrafullalam Ruhin**********************************
+	//**********************Positions Conversations**********************************
+
+	(***********************************************************)
+	(* Camera values from Modbus + trigger handling           *)
+	(***********************************************************)
+
+	tmpX_int := UINT_TO_INT(Cam0_X_uint);
+	tmpY_int := UINT_TO_INT(Cam0_Y_uint);
+	tmpA_int := UINT_TO_INT(Cam0_Angle_uint);
+	trigVal  := Cam0_Trig_uint;
+    
+	Stack_uint := Cam0_Stack_uint;
+	
+	IF Stack_uint = 3000 THEN
+		StackFlag := TRUE;
+	ELSE
+		StackFlag := FALSE;
+	END_IF;
+	
+	
+	PushAppX_dint := UINT_TO_DINT(Cam0_PushAppX_uint);
+	IF PushAppX_dint > 32767 THEN
+		PushAppX_dint := PushAppX_dint - 65536;
+	END_IF;
+
+	PushAppY_dint := UINT_TO_DINT(Cam0_PushAppY_uint);
+	IF PushAppY_dint > 32767 THEN
+		PushAppY_dint := PushAppY_dint - 65536;
+	END_IF;
+
+	PushTravelX_dint := UINT_TO_DINT(Cam0_PushTravelX_uint);
+	IF PushTravelX_dint > 32767 THEN
+		PushTravelX_dint := PushTravelX_dint - 65536;
+	END_IF;
+
+	PushTravelY_dint := UINT_TO_DINT(Cam0_PushTravelY_uint);
+	IF PushTravelY_dint > 32767 THEN
+		PushTravelY_dint := PushTravelY_dint - 65536;
+	END_IF;
+
+	IncomingPushApproachOffsetX := DINT_TO_LREAL(PushAppX_dint) / 10.0;
+	IncomingPushApproachOffsetY := DINT_TO_LREAL(PushAppY_dint) / 10.0;
+	IncomingPushTravelX         := DINT_TO_LREAL(PushTravelX_dint) / 10.0;
+	IncomingPushTravelY         := DINT_TO_LREAL(PushTravelY_dint) / 10.0;
+
+	IF Cam0_PushDirValid_uint = 3000 THEN
+		PushDirValid := TRUE;
+	ELSE
+		PushDirValid := FALSE;
+	END_IF;
+
+	
+	tmpX_mm := INT_TO_LREAL(tmpX_int) / 10.0;
+	tmpY_mm := INT_TO_LREAL(tmpY_int) / 10.0;
+	Angle_Lreal := INT_TO_LREAL(tmpA_int) / 10.0;
+
+	CamPosX_View := tmpX_mm;
+	CamPosY_View := tmpY_mm;
+	CamAngle_View := Angle_Lreal;
+
+
+    
+	
+	// ======================================================
+	// PICK AND PLACE USING CAMERA OBJECT POSITION
+	// Uses CamStartMove + Control/Main.st move execution
+	// ======================================================
+
+
+	// -------------------------------
+	// Timers
+	// -------------------------------
+	tGripClose(IN := (PickPlaceState = 30), PT := T#500ms);
+	tGripOpen(IN := (PickPlaceState = 70), PT := T#500ms);
+	PushWaitTimer(IN := (PickPlaceState = 140), PT := T#1000ms);
+    
+
+	// -------------------------------
+	// Rising edge detection from camera trigger
+	// -------------------------------
+	camTrigRising := FALSE;
+
+	IF (prevTrig = 0) AND (trigVal = 3000) THEN
+		camTrigRising := TRUE;
+	END_IF;
+
+	prevTrig := trigVal;
+
+
+	// -------------------------------
+	// Optional abort/reset
+	// -------------------------------
+	IF PickPlaceAbort THEN
+		CamStartMove := FALSE;
+		GripperCloseCmd := FALSE;
+		GripperOpenCmd := FALSE;
+		VisionFreshAfterPush := FALSE;
+		PushRetryCount := 0;
+		ForcePickAfterPush := FALSE;
+		StackForDecision := FALSE;
+		PickPlaceState := 0;
+	END_IF;
+
+
+	// ======================================================
+	// STATE MACHINE
+	// ======================================================
+	CASE PickPlaceState OF
+
+		// --------------------------------------------------
+		// 0 = IDLE, wait for camera trigger
+		// --------------------------------------------------
+		0:
+			GripperCloseCmd := FALSE;
+			GripperOpenCmd := FALSE;
+			WaitNewDetection := FALSE;
+			VisionFreshAfterPush := FALSE;
+
+			IF camTrigRising THEN
+
+				// Latch camera position once
+				ObjX := tmpX_mm;
+				ObjY := tmpY_mm;
+				ObjA := 0.0;
+
+				ObjPosX_View := ObjX;
+				ObjPosY_View := ObjY;
+				IF ForcePickAfterPush THEN
+					StackForDecision := FALSE;   (* Ignore stack one time and pick *)
+				ELSE
+					StackForDecision := StackFlag;
+				END_IF;
+
+				IF StackForDecision AND PushDirValid AND (PushRetryCount < MaxPushRetry) THEN
+
+					(* First push attempt for this object *)
+					VisionUpdateBeforePush := Cam0_Update_uint;
+
+					(* Count first push as push number 1 *)
+					PushRetryCount := 1;
+
+					(* Latch push direction/offset from Python *)
+					PushApproachOffsetX := IncomingPushApproachOffsetX;
+					PushApproachOffsetY := IncomingPushApproachOffsetY;
+					PushTravelX := IncomingPushTravelX;
+					PushTravelY := IncomingPushTravelY;
+
+					(* Latch object position for push *)
+					PushObjX := ObjX;
+					PushObjY := ObjY;
+
+					PickPlaceState := 100;
+
+				ELSIF StackForDecision AND (PushRetryCount >= MaxPushRetry) THEN
+
+					(* Still stacked after max pushes -> force pick one object *)
+					ForcePickAfterPush := TRUE;
+					StackForDecision := FALSE;
+					PickPlaceState := 10;
+
+				ELSIF StackForDecision AND NOT PushDirValid THEN
+
+    (* Stacked, but Python did not send valid push direction.
+       Safer to wait instead of pushing wrong direction. *)
+					PickPlaceState := 0;
+
+				ELSE
+
+					(* Not stacked OR force-pick active -> normal pick *)
+					PushRetryCount := 0;
+					ForcePickAfterPush := FALSE;
+					StackForDecision := FALSE;
+					PickPlaceState := 10;
+
+				END_IF;
+	
+			END_IF;
+			// ==================================================
+			// PUSH SEQUENCE
+			// ==================================================
+
+			// --------------------------------------------------
+			// 100 = Move above push-start point
+			// --------------------------------------------------
+		100:
+			Par.PosMCS[0] := PushObjX + PushApproachOffsetX;
+			Par.PosMCS[1] := PushObjY + PushApproachOffsetY;
+			Par.PosMCS[2] := PushSafeZ;
+			Par.PosMCS[3] := 0.0;
+			Par.PosMCS[4] := 0.0;
+
+			ParRobot.CoordSystem := mcMCS;
+			MoveFinished := FALSE;
+			CamStartMove := TRUE;
+
+			PickPlaceState := 101;
+
+			// --------------------------------------------------
+			// 101 = Wait above push-start move done
+			// --------------------------------------------------
+		101:
+			IF MoveFinished THEN
+				PickPlaceState := 110;
+			END_IF;
+
+			// --------------------------------------------------
+			// 110 = Move down to push-start point
+			// --------------------------------------------------
+		110:
+			Par.PosMCS[0] := PushObjX + PushApproachOffsetX;
+			Par.PosMCS[1] := PushObjY + PushApproachOffsetY;
+			Par.PosMCS[2] := PushZ;
+			Par.PosMCS[3] := 0.0;
+			Par.PosMCS[4] := 0.0;
+
+			ParRobot.CoordSystem := mcMCS;
+			MoveFinished := FALSE;
+			CamStartMove := TRUE;
+
+			PickPlaceState := 111;
+
+			// --------------------------------------------------
+			// 111 = Wait push-start down move done
+			// --------------------------------------------------
+		111:
+			IF MoveFinished THEN
+				PickPlaceState := 120;
+			END_IF;
+
+			// --------------------------------------------------
+			// 120 = Push through disk side
+			// --------------------------------------------------
+		120:
+			Par.PosMCS[0] := PushObjX + PushApproachOffsetX + PushTravelX;
+			Par.PosMCS[1] := PushObjY + PushApproachOffsetY + PushTravelY;
+			Par.PosMCS[2] := PushZ;
+			Par.PosMCS[3] := 0.0;
+			Par.PosMCS[4] := 0.0;
+
+			ParRobot.CoordSystem := mcMCS;
+			MoveFinished := FALSE;
+			CamStartMove := TRUE;
+
+			PickPlaceState := 121;
+
+			// --------------------------------------------------
+			// 121 = Wait push move done
+			// --------------------------------------------------
+		121:
+			IF MoveFinished THEN
+				PickPlaceState := 130;
+			END_IF;
+
+			// --------------------------------------------------
+			// 130 = Move up after push
+			// --------------------------------------------------
+		130:
+			Par.PosMCS[0] := PushObjX + PushApproachOffsetX + PushTravelX;
+			Par.PosMCS[1] := PushObjY + PushApproachOffsetY + PushTravelY;
+			Par.PosMCS[2] := PushSafeZ;
+			Par.PosMCS[3] := 0.0;
+			Par.PosMCS[4] := 0.0;
+
+			ParRobot.CoordSystem := mcMCS;
+			MoveFinished := FALSE;
+			CamStartMove := TRUE;
+
+			PickPlaceState := 131;
+
+			// --------------------------------------------------
+			// 131 = Wait move-up done
+			// --------------------------------------------------
+		131:
+			IF MoveFinished THEN
+				WaitNewDetection := TRUE;
+				PickPlaceState := 140;
+			END_IF;
+
+			// --------------------------------------------------
+			// 140 = Small wait before new detection
+			// --------------------------------------------------
+		140:
+			CamStartMove := FALSE;
+			
+			IF PushWaitTimer.Q THEN
+				WaitNewDetection := FALSE;
+				PickPlaceState := 150;
+			END_IF;
+
+			// --------------------------------------------------
+			// 150 = Wait for NEW camera trigger
+			// --------------------------------------------------
+		150:
+			CamStartMove := FALSE;
+			VisionFreshAfterPush := (Cam0_Update_uint <> VisionUpdateBeforePush);
+			
+			IF VisionFreshAfterPush THEN
+				VisionUpdateBeforePush := Cam0_Update_uint;
+			
+				ObjX := tmpX_mm;
+				ObjY := tmpY_mm;
+				ObjA := 0.0;
+
+				ObjPosX_View := ObjX;
+				ObjPosY_View := ObjY;
+				
+				IF StackFlag THEN
+
+					IF PushDirValid AND (PushRetryCount < MaxPushRetry) THEN
+
+						(* Next push attempt *)
+						PushRetryCount := PushRetryCount + 1;
+
+						(* Latch new push direction before next push *)
+						PushApproachOffsetX := IncomingPushApproachOffsetX;
+						PushApproachOffsetY := IncomingPushApproachOffsetY;
+						PushTravelX := IncomingPushTravelX;
+						PushTravelY := IncomingPushTravelY;
+
+						PushObjX := ObjX;
+						PushObjY := ObjY;
+
+						PickPlaceState := 100;
+
+					ELSE
+
+        (* Still stacked after max pushes OR no valid push direction.
+           Stop pushing and pick one object. *)
+						ForcePickAfterPush := TRUE;
+						StackForDecision := FALSE;
+						PickPlaceState := 10;
+
+					END_IF;
+
+				ELSE
+
+					(* Objects separated -> normal pick *)
+					PushRetryCount := 0;
+					ForcePickAfterPush := FALSE;
+					StackForDecision := FALSE;
+					PickPlaceState := 10;
+
+				END_IF;
+				
+			END_IF;
+
+
+			// ==================================================
+			// NORMAL PICK-PLACE SEQUENCE
+			// ==================================================
+
+
+			
+
+			// --------------------------------------------------
+			// 10 = Send move above object
+			// --------------------------------------------------
+		10:
+			Par.PosMCS[0] := ObjX;
+			Par.PosMCS[1] := ObjY;
+			Par.PosMCS[2] := SafeZ;
+			Par.PosMCS[3] := 0.0;
+			Par.PosMCS[4] := 0.0;
+
+			ParRobot.CoordSystem := mcMCS;
+			MoveFinished := FALSE;
+			CamStartMove := TRUE;
+
+			PickPlaceState := 11;
+
+
+			// --------------------------------------------------
+			// 11 = Wait until above-object move is finished
+			// --------------------------------------------------
+		11:
+			IF MoveFinished THEN
+				PickPlaceState := 20;
+			END_IF;
+
+
+			// --------------------------------------------------
+			// 20 = Send move down to pick object
+			// --------------------------------------------------
+		20:
+			Par.PosMCS[0] := ObjX;
+			Par.PosMCS[1] := ObjY;
+			Par.PosMCS[2] := PickZ;
+			Par.PosMCS[3] := 0.0;
+			Par.PosMCS[4] := 0.0;
+
+			ParRobot.CoordSystem := mcMCS;
+			MoveFinished := FALSE;
+			CamStartMove := TRUE;
+
+			PickPlaceState := 21;
+
+
+			// --------------------------------------------------
+			// 21 = Wait until pick-down move is finished
+			// --------------------------------------------------
+		21:
+			IF MoveFinished THEN
+				PickPlaceState := 30;
+			END_IF;
+
+
+			// --------------------------------------------------
+			// 30 = Close gripper / vacuum ON
+			// --------------------------------------------------
+		30:
+			GripperCloseCmd := FALSE;
+			GripperOpenCmd := TRUE;
+
+			IF tGripClose.Q THEN
+				PickPlaceState := 40;
+			END_IF;
+
+
+			// --------------------------------------------------
+			// 40 = Send move up with object
+			// --------------------------------------------------
+		40:
+			GripperCloseCmd := FALSE;
+			GripperOpenCmd := TRUE;
+
+			Par.PosMCS[0] := ObjX;
+			Par.PosMCS[1] := ObjY;
+			Par.PosMCS[2] := SafeZ;
+			Par.PosMCS[3] := 0.0;
+			Par.PosMCS[4] := 0.0;
+
+			ParRobot.CoordSystem := mcMCS;
+			MoveFinished := FALSE;
+			CamStartMove := TRUE;
+
+			PickPlaceState := 41;
+
+
+			// --------------------------------------------------
+			// 41 = Wait until move-up is finished
+			// --------------------------------------------------
+		41:
+			GripperCloseCmd := FALSE;
+			GripperOpenCmd := TRUE;
+
+			IF MoveFinished THEN
+				PickPlaceState := 50;
+			END_IF;
+
+
+			// --------------------------------------------------
+			// 50 = Send move above cup
+			// --------------------------------------------------
+		50:
+			GripperCloseCmd := FALSE;
+			GripperOpenCmd := TRUE;
+
+			Par.PosMCS[0] := CupX;
+			Par.PosMCS[1] := CupY;
+			Par.PosMCS[2] := SafeZ;
+			Par.PosMCS[3] := 0.0;
+			Par.PosMCS[4] := 0.0;
+
+			ParRobot.CoordSystem := mcMCS;
+			MoveFinished := FALSE;
+			CamStartMove := TRUE;
+
+			PickPlaceState := 51;
+
+
+			// --------------------------------------------------
+			// 51 = Wait until above-cup move is finished
+			// --------------------------------------------------
+		51:
+			GripperCloseCmd := FALSE;
+			GripperOpenCmd := TRUE;
+
+			IF MoveFinished THEN
+				PickPlaceState := 60;
+			END_IF;
+
+
+			// --------------------------------------------------
+			// 60 = Send move down into cup/place position
+			// --------------------------------------------------
+		60:
+			GripperCloseCmd := FALSE;
+			GripperOpenCmd := TRUE;
+
+			Par.PosMCS[0] := CupX;
+			Par.PosMCS[1] := CupY;
+			Par.PosMCS[2] := PlaceZ;
+			Par.PosMCS[3] := 0.0;
+			Par.PosMCS[4] := 0.0;
+
+			ParRobot.CoordSystem := mcMCS;
+			MoveFinished := FALSE;
+			CamStartMove := TRUE;
+
+			PickPlaceState := 61;
+
+
+			// --------------------------------------------------
+			// 61 = Wait until place-down move is finished
+			// --------------------------------------------------
+		61:
+			GripperCloseCmd := FALSE;
+			GripperOpenCmd := TRUE;
+
+			IF MoveFinished THEN
+				PickPlaceState := 70;
+			END_IF;
+
+
+			// --------------------------------------------------
+			// 70 = Open gripper / release object
+			// --------------------------------------------------
+		70:
+			GripperCloseCmd := FALSE;
+			GripperOpenCmd := FALSE;
+
+			IF tGripOpen.Q THEN
+				PickPlaceState := 80;
+			END_IF;
+
+
+			// --------------------------------------------------
+			// 80 = Send move up after placing
+			// --------------------------------------------------
+		80:
+			GripperCloseCmd := FALSE;
+			GripperOpenCmd := FALSE;
+
+			Par.PosMCS[0] := CupX;
+			Par.PosMCS[1] := CupY;
+			Par.PosMCS[2] := SafeZ;
+			Par.PosMCS[3] := 0.0;
+			Par.PosMCS[4] := 0.0;
+
+			ParRobot.CoordSystem := mcMCS;
+			MoveFinished := FALSE;
+			CamStartMove := TRUE;
+
+			PickPlaceState := 81;
+
+
+			// --------------------------------------------------
+			// 81 = Wait until final move-up is finished
+			// --------------------------------------------------
+		81:
+			GripperCloseCmd := FALSE;
+			GripperOpenCmd := FALSE;
+
+			IF MoveFinished THEN
+				GripperCloseCmd := FALSE;
+				GripperOpenCmd := FALSE;
+
+				(* Reset push retry logic after successful place *)
+				PushRetryCount := 0;
+				ForcePickAfterPush := FALSE;
+				StackForDecision := FALSE;
+				VisionFreshAfterPush := FALSE;
+
+				PickPlaceState := 0;
+			END_IF;
+
+
+
+
+
+			// --------------------------------------------------
+			// Fallback
+			// --------------------------------------------------
+		ELSE
+			CamStartMove := FALSE;
+			GripperCloseCmd := FALSE;
+			GripperOpenCmd := FALSE;
+			VisionFreshAfterPush := FALSE;
+			PickPlaceState := 0;
+
+	END_CASE;
+
+
+
+	
+	
+	//Write Inputs
+	ParRobot.ProgramName 					:= Files[ChosenPrg];
+	ParRobot.Velocity						:= Par.Velocity;
+	ParRobot.Acceleration					:= Par.Acceleration;
+	ParRobot.Deceleration					:= Par.Deceleration;
+	fbMpRobotic5Arm.Override				:= Par.Override;
+	ParRobot.Position[0]					:= Par.PosMCS[0];
+	ParRobot.Position[1]					:= Par.PosMCS[1];
+	ParRobot.Position[2]					:= Par.PosMCS[2];
+	ParRobot.Position[3]					:= Par.PosMCS[3];
+	ParRobot.Position[4]					:= Par.PosMCS[4];
+	
+	//Call Action
+	Visu;
+	
+	//Call funciton
+	fbMpRobotic5Arm();
+	
+	IF fb_FileDevice.handle = 0 THEN
+		fb_FileDevice();
+	ELSE
+		fb_FileDevice.enable := FALSE;
+	END_IF
+	 
+	//Write Outputs	
+	CurPos[0] := fbMpRobotic5Arm.X;
+	CurPos[1] := fbMpRobotic5Arm.Y;
+	CurPos[2] := fbMpRobotic5Arm.Z;
+	CurPos[3] := fbMpRobotic5Arm.B;
+	CurPos[4] := fbMpRobotic5Arm.C;
+	
+	
+	Par.PrgPar.BlockNumber					:= fbMpRobotic5Arm.Info.Program.ProgramMonitor.BlockNumber;
+	Par.PrgPar.LineNumber					:= fbMpRobotic5Arm.Info.Program.ProgramMonitor.LineNumber;
+	Par.PrgPar.CurrentPathVelocity			:= fbMpRobotic5Arm.Info.Path.CurrentPathVelocity;
+	Par.PrgPar.ProgrammedPathVelocity		:= fbMpRobotic5Arm.Info.Path.ProgrammedPathVelocity;
+	Par.PrgPar.RemainingDistance			:= fbMpRobotic5Arm.Info.Path.RemainingDistance;
+	Par.PrgPar.SecondLast					:= fbMpRobotic5Arm.Info.Program.ProgramMonitor.BlockMonitor.SecondLast;
+	Par.PrgPar.Last							:= fbMpRobotic5Arm.Info.Program.ProgramMonitor.BlockMonitor.Last;
+	Par.PrgPar.Current						:= fbMpRobotic5Arm.Info.Program.ProgramMonitor.BlockMonitor.Current;
+	Par.PrgPar.Next							:= fbMpRobotic5Arm.Info.Program.ProgramMonitor.BlockMonitor.Next;
+	Par.PrgPar.SecondNext					:= fbMpRobotic5Arm.Info.Program.ProgramMonitor.BlockMonitor.SecondNext;
+	Par.PrgPar.CurrentPrg					:= fbMpRobotic5Arm.Info.Program.CurrentProgram;
+	CurPosACS.Ax1							:= fbMpRobotic5Arm.Info.JointAxisPosition[0];
+	CurPosACS.Ax2							:= fbMpRobotic5Arm.Info.JointAxisPosition[1];
+	CurPosACS.Ax3							:= fbMpRobotic5Arm.Info.JointAxisPosition[2];
+	CurPosACS.Ax4							:= fbMpRobotic5Arm.Info.JointAxisPosition[3];
+	CurPosACS.Ax5							:= fbMpRobotic5Arm.Info.JointAxisPosition[4];
+	
+
+
+	
+END_PROGRAM
+
+PROGRAM _EXIT
+		
+	//Call function to stop execution without error
+	fbMpRobotic5Arm.Enable 				:= FALSE;
+	fbMpRobotic5Arm();
+	
+END_PROGRAM
+
+
+
+
+
+
+
+initRobot variable.
+
+
+(*CONSTANTS*)
+VAR CONSTANT
+	THRESHOLD_POS_IMAGE : REAL := 1; (*Threshold for changing the image of the current movement *)
+	INIT_OVERRIDE : REAL := 100; (*Initial value for the override value*)
+	INIT_JOG_VELOCITY : REAL := 10; (*Initial value for jog velocity*)
+	INIT_PATH_VELOCITY : INT := 200; (*Pathlimit velocity*)
+	INIT_PATH_ACCELERATION : INT := 800; (*Pathlimit acceleration*)
+	INIT_PATH_DECELERATION : INT := 800; (*Pathlimit deceleration*)
+	INIT_VELOCITY : REAL := 50; (*Initial velocity*)
+	INIT_HOMING_POS_X : LREAL := 200; (*X coordinate after homing*)
+	INIT_HOMING_POS_Y_B_C : LREAL := 0.0; (*Y, B, C coordinate after homing*)
+	INIT_HOMING_POS_Z : LREAL := 340; (*Z coordinate after homing*)
+	INIT_DECELERATION : REAL := 50; (*Initial deceleration*)
+	INIT_ACCELERATION : REAL := 50; (*Initial acceleration*)
+	IMAGE_LEFT_ARROW : USINT := 0; (*Index for image with arrow to the left*)
+	IMAGE_RIGHT_ARROW : USINT := 1; (*Index for image wirth arrow to the right*)
+	IMAGE_POWER_OFF : USINT := 2; (*Index for powered off image*)
+	IMAGE_ERROR : USINT := 3; (*Index for error image*)
+	IMAGE_STOP : USINT := 4; (*Index for stop image*)
+END_VAR
+(*Vars*)
+VAR
+	Par : Pars_typ; (*Parameter for the ParRobot var*)
+	CurPosACS : CurPosACS_typ; (*Current position values in ACS*)
+	ChosenPrg : USINT; (*Number of the chosen program in the list*)
+	i : USINT; (*Loop count*)
+END_VAR
+(*FUNCTIONBLOCKS*)
+VAR
+	fb_FileDevice : DevLink;
+END_VAR
+
+(*T M Ashrafullalam Ruhin*)
+
+VAR
+	tmpX_int     : INT;
+	tmpY_int     : INT;
+	tmpX_mm      : LREAL;
+	tmpY_mm      : LREAL;
+	tmpA_int : INT;
+	Angle_Lreal : LREAL;
+	trigVal      : UINT;
+	prevTrig     : UINT := 0;
+
+	Cam0_X_uint    : UINT;
+	Cam0_Y_uint    : UINT;
+	Cam0_Angle_uint: UINT;
+	Cam0_Trig_uint : UINT;
+	Cam0_Stack_uint : UINT;
+	Cam0_Update_uint : UINT;
+	Cam0_PushAppX_uint      : UINT := 0;
+	Cam0_PushAppY_uint      : UINT := 0;
+	Cam0_PushTravelX_uint   : UINT := 0;
+	Cam0_PushTravelY_uint   : UINT := 0;
+	Cam0_PushDirValid_uint  : UINT := 0;
+
+    
+
+	ObjPosX_View : LREAL;
+	ObjPosY_View : LREAL;
+	CamPosX_View : LREAL;
+	CamPosY_View : LREAL;
+	CamAngle_View : LREAL;
+
+END_VAR
+
+
+(*Pick and Place*)
+
+VAR
+	camTrigRising   : BOOL := FALSE;
+	(*Stacked Objects*)
+	Stack_uint : UINT;
+	StackFlag : BOOL;
+	
+	(* Pick and place state*)
+	PickPlaceState  : INT := 0;
+	MoveStarted     : BOOL := FALSE;
+
+	 (*Object position from camera, robot coordinate*)
+	ObjX            : LREAL := 0.0;
+	ObjY            : LREAL := 0.0;
+	ObjA            : LREAL := 0.0;
+
+	 (*Cup/place position, CHANGE THESE*)
+	CupX            : LREAL := 319.0;   (* change TO your cup center X*)
+	CupY            : LREAL := 68.0;      (*change TO your cup center Y*)
+
+	 (*Z positions, CHANGE CAREFULLY*)
+	SafeZ           : LREAL := 390.0;   (* safe travel height*)
+	PickZ           : LREAL := 94.0;   (* object pick height*)
+	PlaceZ          : LREAL := 185.0;   (* cup/place height*)
+	
+	(*push, object*)
+	
+
+
+	PushMode            : BOOL := TRUE;
+	WaitNewDetection    : BOOL := FALSE;
+
+	PushObjX            : LREAL := 0.0;
+	PushObjY            : LREAL := 0.0;
+	PushSafeZ           : LREAL := 390.0;
+	PushZ               : LREAL := 99.0;
+
+	(* start outside the disk, then push through it *)
+	PushApproachOffsetX : LREAL := -18.0;
+	PushApproachOffsetY : LREAL := 0.0;
+
+	PushTravelX         : LREAL := 50.0;
+	PushTravelY         : LREAL := 0.0;
+
+
+	LastVisionUpdate : UINT;
+	VisionUpdateBeforePush : UINT := 0;
+	VisionFreshAfterPush : BOOL := FALSE;
+	PushRetryCount  : INT := 0;
+	MaxPushRetry   :INT := 2;
+	ForcePickAfterPush    : BOOL := FALSE;  (* After max pushes, ignore stack one TIME and pick*)
+	StackForDecision      : BOOL := FALSE;  (* Final stack decision used by state machine*)
+
+	
+	(* PushTravelX/Y only when a new push starts.*)
+	PushAppX_dint           : DINT := 0;
+	PushAppY_dint           : DINT := 0;
+	PushTravelX_dint        : DINT := 0;
+	PushTravelY_dint        : DINT := 0;
+
+	IncomingPushApproachOffsetX : LREAL := 0.0;
+	IncomingPushApproachOffsetY : LREAL := 0.0;
+	IncomingPushTravelX         : LREAL := 0.0;
+	IncomingPushTravelY         : LREAL := 0.0;(*first*) 
+
+	PushDirValid            : BOOL := FALSE;
+
+	
+	 (*Gripper commands, connect these TO your REAL outputs*)
+	GripperCloseCmd : BOOL := FALSE;
+	GripperOpenCmd  : BOOL := FALSE;
+
+	(* Timers*)
+	tGripClose      : TON;
+	tGripOpen       : TON;
+	PushWaitTimer   : TON;
+	tVisionRecheck  : TON;
+
+	(* Optional abort/reset*)
+	PickPlaceAbort  : BOOL := FALSE;
+END_VAR
+
+
+
+
+Control. Main. Main.st
+
+(*********************************************************************************
+ * Copyright: B&R Industrial Automation GmbH 
+ * Author:    huebnern 
+ * Created:   January 23, 2020/8:20 AM 
+ *********************************************************************************)
+//Main control of the system
+PROGRAM _INIT
+	
+	//Init Status error
+	MainPar.VisuPars.InError 	:= FALSE;
+	MainPar.VisuPars.NotInError	:= TRUE;
+	
+	//Init Jog velocity
+	JogVelocity 				:= INIT_JOG_VELOCITY;
+	
+	//
+	AllowJog := TRUE;
+	
+	Teach_Pos[0].Pos.X						:=	240;
+	Teach_Pos[0].Pos.Y						:= 	0;
+	Teach_Pos[0].Pos.Z						:=	335;
+	Teach_Pos[0].Orient.Angle1				:=	0;
+	Teach_Pos[0].Orient.Angle2				:=	0;
+	
+	Teach_Pos[1].Pos.X := 20.699866696484403;
+	Teach_Pos[1].Pos.Y := -16.763507571369498;
+	Teach_Pos[1].Pos.Z	:= 680.95033173265676;
+	Teach_Pos[1].Orient.Angle1 := -126.89365872204304;
+	Teach_Pos[1].Orient.Angle2 := 140.99818452000619;
+	
+	Teach_Pos[2].Pos.X := -69.244968642624457;
+	Teach_Pos[2].Pos.Y := 56.0771029659347;
+	Teach_Pos[2].Pos.Z	:= 672.76899259820129;
+	Teach_Pos[2].Orient.Angle1 := -111.97058904528618;
+	Teach_Pos[2].Orient.Angle2 := 140.99818452000619;
+	
+	Teach_Pos[3].Pos.X := 240;
+	Teach_Pos[3].Pos.Y := 0;
+	Teach_Pos[3].Pos.Z	:= 335;
+	Teach_Pos[3].Orient.Angle1 := 0;
+	Teach_Pos[3].Orient.Angle2 := 0;
+	
+END_PROGRAM
+
+PROGRAM _CYCLIC	
+	Aktor := Sensor;
+	//Error Reset
+	fbMpRobotic5Arm.ErrorReset				:= MainPar.Cmd.ErrorReset;
+	
+	//Write status 
+	StatusMain;
+	
+	//Change visualization vars
+	VisuDisable;
+	
+	
+
+	
+	//Power On
+	IF MainPar.Cmd.PowerOn THEN
+		IF fbMpRobotic5Arm.Info.ReadyToPowerOn AND MainPar.StateMachine = STATE_Disabled THEN
+			MainPar.StateMachine 	:= STATE_PowerOn;
+		END_IF
+	ELSE
+		
+		MainPar.StateMachine 		:= STATE_Disabled;
+		
+	END_IF
+	
+	(*gMainState := MainPar.StateMachine;*)
+	
+	 
+	
+	//---------------------------------------------
+	//-------------State Machine-------------------
+	//---------------------------------------------
+	CASE MainPar.StateMachine OF
+			
+		//--------State Disabled-------------------	
+		STATE_Disabled:
+			
+			//Power robot off
+			fbMpRobotic5Arm.Power 			:= FALSE;
+			
+			//Set PreStateIdent
+			MainPar.PreStateIdent 			:= STATE_Disabled;
+			
+			//Reset Error as long as the robot is disabled
+			MainPar.VisuPars.InError 	:= FALSE;
+			MainPar.VisuPars.NotInError	:= TRUE;
+		
+			//--------State PowerOn-------------------	
+		STATE_PowerOn:	
+
+			//Power robot on
+			fbMpRobotic5Arm.Power 			:= TRUE;
+			
+			IF MainPar.Status = Idle THEN
+				MainPar.StateMachine 		:= STATE_WaitForHome;
+			END_IF
+				
+			//--------State WaitForHome-------------------	
+		STATE_WaitForHome:
+
+			//Set PreStateIdent
+			MainPar.PreStateIdent 			:= STATE_WaitForHome;
+			
+			//Reset Stop
+			IF fbMpRobotic5Arm.Stop THEN
+				fbMpRobotic5Arm.Stop 		:= FALSE;
+			END_IF
+			
+			IF MainPar.Cmd.Home THEN
+				MainPar.StateMachine 	:= STATE_Home;
+				MainPar.HomingCount		:= NoHoming;
+				//Reset command
+				MainPar.Cmd.Home 		:= FALSE;
+
+				
+			END_IF
+		
+			//--------State Home-------------------	
+		STATE_Home:
+			
+			fbMpRobotic5Arm.Home := TRUE;
+			
+			IF MainPar.HomingCount = NoHoming THEN
+				ChangeHomingMode := FALSE;
+			ELSIF MainPar.HomingCount = DefaultHomingDone THEN
+				ChangeHomingMode := TRUE;
+			END_IF
+			
+			
+			IF EDGEPOS(fbMpRobotic5Arm.IsHomed) THEN
+				MainPar.HomingCount 		:= MainPar.HomingCount + 1;
+				fbMpRobotic5Arm.Home 		:= FALSE;
+			END_IF
+			
+			IF MainPar.HomingCount = DirectHomingDone THEN
+				MainPar.StateMachine 		:= STATE_Idle;
+				fbMpRobotic5Arm.Home 		:= FALSE;
+			ELSIF MainPar.Cmd.Stop THEN
+				MainPar.StateMachine 		:= STATE_WaitForHome;
+				fbMpRobotic5Arm.Stop 		:= TRUE;
+				fbMpRobotic5Arm.Home 		:= FALSE;
+				//Reset command
+				MainPar.Cmd.Stop 			:= FALSE;
+			END_IF
+		
+			//--------State Idle-------------------	
+			
+		STATE_Idle:
+			(*TM Ashrafullalam Ruhin*)
+			MoveFinished := FALSE;
+		
+			//Set PreStateIdent
+			MainPar.PreStateIdent 			:= STATE_Idle;	
+			
+			//Reset Stop
+			IF fbMpRobotic5Arm.Stop THEN
+				fbMpRobotic5Arm.Stop 		:= FALSE;
+			END_IF
+			(* T M Ashrafullalam Ruhin*)
+			homeTrigVal := Home_uint;
+			
+			IF (prevHomeTrig = 0) AND (homeTrigVal = 3000) THEN
+				MainPar.Cmd.Home := TRUE;
+			END_IF;	
+			
+			prevHomeTrig := homeTrigVal;
+			
+			IF CamStartMove THEN 
+				MainPar.Cmd.MoveIndex := FALSE;   (* use MoveLinear *)
+				MainPar.StateMachine := STATE_MoveSetPos;
+
+			ELSIF MainPar.Cmd.Home THEN
+				MainPar.HomingCount := NoHoming;
+				MainPar.Cmd.Home := FALSE;
+				MainPar.StateMachine := STATE_Home;
+
+			ELSE
+
+				
+				//Change to GCode state in case of visu is currently on the G-Code page
+				IF (MainPar.GoToState.GCode) AND EDGEPOS(MainPar.Cmd.Start) THEN
+					MainPar.StateMachine 	:= STATE_GCode;
+				END_IF
+				
+				//Change to Tipping state in case of visu is currently on the Tipping page
+				IF (MainPar.GoToState.Tipping) AND (JogDirectionSet) THEN
+					MainPar.StateMachine 	:= STATE_Tipping;
+				END_IF
+				
+				//Change to MoveSetPos state in case of visu is currently on the MoveSetPos page
+				IF (MainPar.GoToState.MoveSetPos) AND EDGEPOS(MainPar.Cmd.Start) THEN
+					MainPar.StateMachine 	:= STATE_MoveSetPos;
+				END_IF
+				
+			END_IF
+			
+			//--------State G-Code-------------------		
+		STATE_GCode:
+			
+			//Start movement
+			fbMpRobotic5Arm.MoveProgram 		:= TRUE;
+			
+			//Stop movement
+			IF MainPar.Cmd.Stop THEN
+				fbMpRobotic5Arm.Stop 			:= TRUE;
+				fbMpRobotic5Arm.MoveProgram 	:= FALSE;
+				MainPar.StateMachine 			:= STATE_Idle;
+			ELSIF fbMpRobotic5Arm.MoveDone THEN
+				fbMpRobotic5Arm.MoveProgram 	:= FALSE;
+				MainPar.StateMachine 			:= STATE_Idle;
+			END_IF		
+			
+			//--------State Tipping-------------------		
+		STATE_Tipping:
+			
+			//CHange coordinate system
+			ParRobot.CoordSystem 			:= mcACS;
+			
+			//Set velocity for chosen axis with action
+			Tipping;
+	
+			//Call Jog
+			IF AllowJog THEN
+				fbMpRobotic5Arm.Jog := TRUE;
+			ELSE
+				fbMpRobotic5Arm.Jog := FALSE;
+			END_IF
+			
+			//Call action
+			//Tipping;
+			
+			IF NOT JogDirectionSet THEN
+				MainPar.StateMachine 		:= STATE_Idle;
+				fbMpRobotic5Arm.Jog 		:= FALSE;
+			END_IF
+			
+			//--------State MoveSetPos-------------------
+			(*T M Ashrafullalam Ruhin*)
+		STATE_MoveSetPos:
+	
+			//change coordinate system
+			ParRobot.CoordSystem 				:= mcMCS;
+			
+			//Keep linear move command active in this state 
+			fbMpRobotic5Arm.MoveDirect  := FALSE;
+		    fbMpRobotic5Arm.MoveLinear 	:= TRUE;
+					
+			//once motion has really started clear camera request
+			IF fbMpRobotic5Arm.MoveActive THEN
+				CamStartMove := FALSE;
+			END_IF	
+
+			
+			//Stop movement
+			IF MainPar.Cmd.Stop THEN
+				fbMpRobotic5Arm.Stop 			:= TRUE;
+				fbMpRobotic5Arm.MoveDirect 	:= FALSE;
+				fbMpRobotic5Arm.MoveLinear 	:= FALSE;
+				CamStartMove := FALSE;
+				MainPar.StateMachine 			:= STATE_Idle;
+			ELSIF fbMpRobotic5Arm.MoveDone THEN
+				fbMpRobotic5Arm.MoveDirect 	:= FALSE;
+				fbMpRobotic5Arm.MoveLinear 	:= FALSE;
+				CamStartMove := FALSE;
+				MoveFinished := TRUE;
+				MainPar.StateMachine 			:= STATE_Idle;
+			END_IF
+			
+			//--------State Error-------------------		
+		STATE_Error:
+		
+			//Set output var for visu
+			MainPar.VisuPars.InError 		:= TRUE;
+			MainPar.VisuPars.NotInError		:= FALSE;
+			
+			//Stop movement
+			fbMpRobotic5Arm.Stop 			:= TRUE;
+			fbMpRobotic5Arm.MoveDirect 	:= FALSE;
+			fbMpRobotic5Arm.MoveLinear 	:= FALSE;
+			fbMpRobotic5Arm.Jog 			:= FALSE;
+			fbMpRobotic5Arm.MoveProgram 	:= FALSE;
+			fbMpRobotic5Arm.Home 			:= FALSE;
+				
+			//go out of the error  state as soon as no error is active
+			IF MainPar.Status <> Error THEN
+				MainPar.StateMachine 		:= MainPar.PreStateIdent;
+				fbMpRobotic5Arm.Stop 		:= FALSE;
+				MainPar.VisuPars.InError 	:= FALSE;
+				MainPar.VisuPars.NotInError	:= TRUE;
+				MainPar.Cmd.ErrorReset		:= FALSE;
+			END_IF
+		
+	END_CASE	
+	
+END_PROGRAM
+
+PROGRAM _EXIT
+ 
+END_PROGRAM
+
+
+Control.Main::Variables
+
+VAR
+	i : INT; (*Loop count*)
+	JogVelocity : REAL; (*Velocity for jogging, must be positive*)
+	MainPar : MainPar_typ; (*All local variables for the control task*)
+END_VAR
+(*CONSTANTS*)
+VAR CONSTANT
+	INIT_JOG_VELOCITY : REAL := 10; (*Initial value for jog velocity*)
+END_VAR
+VAR
+	Aktor : BOOL;
+	LampeRot : BOOL;
+	LampeGelb : BOOL;
+	LampeGruen : BOOL := FALSE;
+	Schalter01 : BOOL;
+	Schalter02 : BOOL;
+	Schalter03 : BOOL;
+	Sensor : BOOL;
+	PointVar : McPointType;
+END_VAR
+
+
+VAR	
+	homeTrigVal : UINT;
+	prevHomeTrig : UINT := 0;
+END_VAR
+
+
